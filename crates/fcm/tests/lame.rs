@@ -14,7 +14,7 @@
 mod common;
 
 use common::{AT_X0, AT_Y0, AT_Z0, AT_Z1, INNER, quarter_tube};
-use fieldcraft_fcm::{Load, Material, Options, Solution, Support, solve};
+use fieldcraft_fcm::{Load, Material, Options, Solution, Solver, Support, solve};
 use fieldcraft_solver::Limits;
 
 const STEEL: Material = Material { young: 210e9, poisson: 0.3, density: 7850.0 };
@@ -99,6 +99,37 @@ fn a_coarse_grid_is_within_a_few_per_cent() {
     let (displacement, stress) = report("degree 2", &solution);
     assert!(displacement < 0.05, "displacement error {displacement:.3e}");
     assert!(stress < 0.25, "stress error {stress:.3e}");
+}
+
+/// The tube solved by the iteration ([`Solver::Iterate`]): cells that a curved surface cuts,
+/// with cells divided at the bore and by rounds that follow the solution. Its errors to the
+/// closed form and its strain energy are those of the factorization to ten times the
+/// iteration's tolerance η, the square root of the fictitious stiffness (η is of the energy
+/// norm, a mean, and these are values at points): the iteration stops far below the error of
+/// the grid. The last case ends in a round whose system is so small that the steps it is
+/// allowed run out, and it is factored after all.
+#[test]
+fn the_iteration_finds_the_tube_as_the_factorization_does() {
+    let near = 10.0 * Options::FICTITIOUS.sqrt();
+    for (name, options, gives_way) in [
+        ("degree 2", Options { degree: 2, depth: 1, ..Options::new(0.025) }, false),
+        ("degree 3, a level at the bore", Options { degree: 3, depth: 1, refine: 1, ..Options::new(0.1) }, false),
+        ("degree 2, a level and a round", Options { degree: 2, depth: 1, refine: 1, adapt: 1, ..Options::new(0.1) }, true),
+    ] {
+        let factored = tube(&Options { solver: Solver::Factor, ..options });
+        let iterated = tube(&Options { solver: Solver::Iterate, ..options });
+        let (direct, found) = (report(&format!("{name}, factored"), &factored), report(&format!("{name}, iterated"), &iterated));
+        let stats = &iterated.stats;
+        println!("{name}: {} steps, estimate {:.1e}, refactored {}", stats.iterations, stats.iteration_error, stats.refactored);
+        assert!(
+            stats.iterations > 0 && stats.refactored == gives_way && gives_way == (stats.iteration_error > stats.fictitious.min(Options::FICTITIOUS)),
+            "{name}: {stats:?}"
+        );
+        assert_eq!((stats.unknowns, stats.levels, stats.rounds), (factored.stats.unknowns, factored.stats.levels, factored.stats.rounds), "{name}");
+        assert!((found.0 - direct.0).abs() < near && (found.1 - direct.1).abs() < near, "{name}: {found:?} against {direct:?}");
+        let energy = (iterated.strain_energy - factored.strain_energy).abs() / factored.strain_energy;
+        assert!(energy < near, "{name}: the strain energies are {energy:.1e} apart");
+    }
 }
 
 /// The change between two degrees on the same cells is the convergence indicator: it falls as

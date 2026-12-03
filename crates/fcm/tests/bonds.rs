@@ -13,7 +13,7 @@
 mod common;
 
 use common::{X_HI, X_LO, Y_HI, Y_LO, Z_HI, Z_LO, block, slide};
-use fieldcraft_fcm::{Assembly, Basis, Bond, Curved, Error, Grip, Load, Material, Options, Part, Support, solve_assembly};
+use fieldcraft_fcm::{Assembly, Basis, Bond, Curved, Error, Grip, Load, Material, Options, Part, Solver, Support, solve_assembly};
 use fieldcraft_mesh::surface::BoundarySurface;
 use fieldcraft_solver::Limits;
 
@@ -130,6 +130,53 @@ fn constant_stress_goes_through_a_bond_between_two_grids() {
                 assert!((solution.stats.smallest_fraction - 1.0).abs() < 1e-12);
             }
             check(&format!("{name}, swapped {swap}"), &assembly, [STEEL; 2], 1e-9);
+        }
+    }
+}
+
+/// Two bodies and their bond are one system, which the iteration solves when the parts ask
+/// for it ([`Solver::Iterate`]): every two cells the bond couples are a block of its
+/// preconditioner. Parts that ask for different ways are refused. On grid planes the constant
+/// stress is found to the iteration's tolerance η, the square root of the fictitious
+/// stiffness; with cut cells to the fictitious stiffness's own error, as by the factorization.
+/// The reaction, which the factorization has to a part in a million, is within η of the load.
+#[test]
+fn constant_stress_goes_through_a_bond_by_the_iteration() {
+    let eta = Options::FICTITIOUS.sqrt();
+    for (name, offset, tolerance) in [("on grid planes", [0.0; 3], eta), ("cut cells", [0.31, 0.62, 0.13], 5e-3)] {
+        for grip in [Grip::Bonded, Grip::Sliding] {
+            let grid = |cells: f64, degree: usize, solver: Solver| Options { degree, offset, solver, ..Options::new(cells) };
+            let mixed = [grid(CELLS[0], 2, Solver::Iterate), grid(CELLS[1], 3, Solver::Factor)];
+            assert!(matches!(pulled([STEEL; 2], mixed, grip, false), Err(Error::Invalid(message)) if message.contains("the same solver")));
+            let options = [grid(CELLS[0], 2, Solver::Iterate), grid(CELLS[1], 3, Solver::Iterate)];
+            let assembly = pulled([STEEL; 2], options, grip, false).unwrap();
+            let first = assembly.solutions[0].stats;
+            for solution in &assembly.solutions {
+                let stats = &solution.stats;
+                assert!(
+                    stats.iterations > 0 && !stats.refactored && stats.iteration_error <= stats.fictitious.min(Options::FICTITIOUS),
+                    "{name}, {grip:?}: {stats:?}"
+                );
+                assert_eq!(
+                    (stats.iterations, stats.iteration_error, stats.factor_entries),
+                    (first.iterations, first.iteration_error, first.factor_entries)
+                );
+            }
+            let (displacement, stress) = errors(&assembly, [STEEL; 2]);
+            let force = STRESS * ACROSS[0] * ACROSS[1];
+            let reaction = assembly.solutions[0].reactions.iter().find(|r| r.face == X_LO).unwrap().force[0];
+            println!(
+                "iterated, {name}, {grip:?}: {} + {} unknowns, {} steps, displacement error {displacement:.2e}, stress error {stress:.2e}, reaction {:.1e} off",
+                first.unknowns,
+                assembly.solutions[1].stats.unknowns,
+                first.iterations,
+                (reaction + force).abs() / force
+            );
+            assert!(
+                displacement < tolerance && stress < tolerance,
+                "{name}, {grip:?}: displacement error {displacement:.3e}, stress error {stress:.3e}"
+            );
+            assert!((reaction + force).abs() < eta * force, "{name}, {grip:?}: reaction {reaction}");
         }
     }
 }

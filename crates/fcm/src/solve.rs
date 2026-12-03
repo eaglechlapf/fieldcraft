@@ -23,8 +23,10 @@ use crate::islands::{self, CutLeaf, Held, Sheets};
 use crate::legendre::MAX_DEGREE;
 use crate::moments::Scratch;
 use crate::refine::{Map, Node, Tree};
+use crate::schwarz::Schwarz;
 use crate::space::{Kind, NONE, Space, highest, local_modes, places};
 use crate::{Error, Result};
+use crate::{condense, iterative, schwarz};
 
 /// Cells of the grid, at most (most of them outside the part). The cells made by dividing for
 /// the surface's curvature and for the rounds that follow the solution are as many again at
@@ -152,6 +154,20 @@ pub enum Basis {
     /// Lamé's cylinder it reaches the accuracy of the tensor product of degree 4 at degree 6,
     /// with fewer unknowns (`tests/lame.rs`). It saves memory.
     Trunk,
+}
+
+/// How the system of a step is solved ([`Options::solver`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Solver {
+    /// Factored where the factor fits its limit ([`Limits::max_factor_entries`]), and iterated
+    /// on where it does not.
+    #[default]
+    Auto,
+    /// Factored (a sparse Cholesky factorization): the solution of the system to rounding. A
+    /// system whose factor does not fit its limit is refused.
+    Factor,
+    /// Iterated on, whatever its size: conjugate gradients, to a tolerance.
+    Iterate,
 }
 
 /// How the part is discretised.
@@ -325,6 +341,63 @@ pub struct Options {
     /// The share of the indicator's sum whose cells a round of [`Options::adapt`] divides, in
     /// (0, 1) ([`Options::SHARE`]).
     pub share: f64,
+    /// How the system is solved.
+    ///
+    /// **Factored**, the solution is that of the system to rounding, and the factor takes
+    /// memory that grows faster than the system does: a system whose factor has more entries
+    /// than [`Limits::max_factor_entries`] cannot be factored.
+    ///
+    /// **Iterated on**, it takes less: the matrix, and the factors of a preconditioner, which
+    /// count against the same limit. The unknowns every element has to itself are taken out
+    /// first (`condense.rs`), and the others are found by conjugate gradients with an additive
+    /// Schwarz preconditioner of two levels, a block for the cells around every vertex and the
+    /// linear functions of the grid (`schwarz.rs`). The iteration stops when the error it
+    /// leaves is estimated to be no more than η in the energy norm, relative to the energy
+    /// norm of what it has found; `iterative.rs` says what the estimate is and what it does
+    /// not promise. What it has found is the solution of the system the elements' own
+    /// unknowns are taken out of, and its energy is in that system's stiffness: the whole
+    /// system's (the part's stiffness with the fictitious one and the terms of supports and
+    /// joints), less what the loads on those unknowns store in their elements alone, so
+    /// against the energy of the whole system the stop is no looser.
+    ///
+    /// η² is the fictitious stiffness the step is solved with ([`Stats::fictitious`]; of
+    /// several bodies the smallest), and [`Options::FICTITIOUS`] where that is larger. On
+    /// cells the surface cuts the fictitious stiffness adds an error of the order of its
+    /// square root in the energy norm (M. Dauge, A. Düster, E. Rank, *Theoretical and
+    /// numerical investigation of the finite cell method*, J. Sci. Comput. 65(3):1039–1064,
+    /// 2015; Theorem 4.1 of the preprint hal-00850602, for the p-version on a fixed grid with
+    /// exact integration), so the iteration is taken as far as the method's own error of that
+    /// kind goes and no further; a stiffness that was raised is no reason to stop sooner.
+    /// The constant of that bound is not known: this is the scale of the tolerance, not a
+    /// balance of two numbers. Rounds that follow the solution compare strain energies
+    /// ([`Options::settle`]), and the iteration stops where its estimate of what was missing
+    /// from the energy ten steps before is no more than η² of it: a `settle` below η asks
+    /// for a change smaller than the scale of that stop. The estimate is no bound, so the
+    /// energies are not known to η² of themselves.
+    ///
+    /// The iteration may take the multiplications that factoring its system would
+    /// ([`fieldcraft_solver::cholesky::work`]; a step's are the entries of the matrix that a
+    /// product reads and twice those of the preconditioner's factors), which bounds what is
+    /// lost on a system it suits badly at the work of the factorization. Where it has not
+    /// stopped by then, the system it was iterating on (the one left when the elements' own
+    /// unknowns are taken out) is factored after all ([`Stats::refactored`]), and the step is
+    /// refused where that factor does not fit. [`Stats::iterations`] and
+    /// [`Stats::iteration_error`] say how it went.
+    ///
+    /// At degree 1 every function is linear: the coarse level is the whole system, its
+    /// factor is the system's, and the iteration saves nothing. At any degree the coarse
+    /// level's factor grows as that of trilinear elements on the same cells does.
+    ///
+    /// A system is singular for the iteration where the unknowns an element has to itself,
+    /// a block or the coarse level of the preconditioner are singular to the factorization's
+    /// tolerance, or a step finds a direction without stiffness. A part that nothing holds is
+    /// found by the coarse level, whose functions can move as a rigid body. This is not the
+    /// factorization's test, which takes every unknown against those it eliminated before
+    /// it: either may refuse a system the other solves.
+    ///
+    /// The parts of an assembly are one system and are solved one way: parts that are given
+    /// different choices are refused.
+    pub solver: Solver,
 }
 
 impl Options {
@@ -401,6 +474,7 @@ impl Options {
             adapt: 0,
             settle: 0.0,
             share: Options::SHARE,
+            solver: Solver::Auto,
         }
     }
 
@@ -490,7 +564,8 @@ pub struct Stats {
     pub quadrature_points: usize,
     /// Entries of the stiffness, as the factorization counts them.
     pub stiffness_entries: usize,
-    /// Entries of the Cholesky factor.
+    /// Entries of the Cholesky factor the system was solved with; of a system that was
+    /// iterated on ([`Options::solver`]), the entries of the preconditioner's factors.
     pub factor_entries: usize,
     /// The volume of the part as the cells hold it.
     pub volume: f64,
@@ -577,6 +652,20 @@ pub struct Stats {
     /// Whether a round of [`Options::adapt`] was left out: with its cells the step would have
     /// passed a limit, or could not be solved.
     pub left_out: bool,
+    /// The steps of the iteration the system was solved with ([`Options::solver`]); 0 when it
+    /// was factored without one, and when the iteration had nothing to find: no load on the
+    /// unknowns it is for, or none of those (every function an element's own).
+    pub iterations: usize,
+    /// The iteration's estimate at its last step: the share of the energy it has found that
+    /// its last ten steps added. That estimates the square of the error in the energy norm
+    /// ten steps before, relative to that energy, and bounds it from below in exact
+    /// arithmetic only; it is no bound of the error that is left (`iterative.rs`). 1 after
+    /// fewer steps than ten; 0 when the system was factored without an iteration, when the
+    /// iteration had nothing to find, and when the residual fell to its rounding.
+    pub iteration_error: f64,
+    /// Whether the iteration used up its steps before its estimate met the tolerance, and the
+    /// system was factored after all: the solution is then the factorization's.
+    pub refactored: bool,
 }
 
 /// How far two solutions of the same step are apart ([`Solution::change_from`]): an indicator
@@ -970,11 +1059,21 @@ fn smaller(refine: usize) -> &'static str {
     if refine > 0 { "use a larger cell size, a lower degree or fewer levels of refinement" } else { "use a larger cell size or a lower degree" }
 }
 
-fn factor_error(e: FactorError, refine: usize) -> Error {
+/// How the bodies of one system are solved, from what each asks for: they are one system,
+/// solved one way, and bodies that ask for different ways are refused.
+pub(crate) fn one_solver(mut asked: impl Iterator<Item = Solver>) -> Result<Solver> {
+    let first = asked.next().unwrap_or(Solver::Auto);
+    if asked.any(|solver| solver != first) {
+        return Err(Error::Invalid("the parts of an assembly are one system and are solved one way: give them all the same solver".into()));
+    }
+    Ok(first)
+}
+
+/// What a factorization could not do, as an error of a solve; `refine` is in the wording of
+/// a factor that is too large.
+pub(crate) fn factor_error(e: FactorError, refine: usize) -> Error {
     match e {
-        FactorError::NotPositiveDefinite { column } | FactorError::Singular { column } => Error::Singular(format!(
-            "the stiffness is singular to working precision (equation {column}): the supports leave a rigid motion of the part free, or a cell holds so little material that the fictitious stiffness no longer determines its unknowns"
-        )),
+        FactorError::NotPositiveDefinite { column } | FactorError::Singular { column } => Error::singular(&format!("equation {column}")),
         FactorError::TooLarge { entries, limit } => {
             Error::Limit(format!("the factorization needs {entries} entries; the limit is {limit} ({})", smaller(refine)))
         }
@@ -1914,6 +2013,9 @@ pub(crate) fn prepare(
         rounds: 0,
         settled: 0.0,
         left_out: false,
+        iterations: 0,
+        iteration_error: 0.0,
+        refactored: false,
     };
     Ok(Body {
         options: *options,
@@ -2220,23 +2322,129 @@ impl Body {
     }
 }
 
+/// The functions of every element of the bodies, body by body.
+fn elements(bodies: &[Body]) -> Vec<&[usize]> {
+    bodies.iter().flat_map(|body| (0..body.space.elements.len()).map(|element| body.space.functions(element))).collect()
+}
+
 /// The functions of every element of the bodies, body by body, and then the lists `coupled`:
 /// what the unknowns are ordered by and what the matrix has entries for.
 fn lists<'a>(bodies: &'a [Body], coupled: &'a [Vec<usize>]) -> Vec<&'a [usize]> {
-    let cells = bodies.iter().flat_map(|body| (0..body.space.elements.len()).map(|element| body.space.functions(element)));
-    cells.chain(coupled.iter().map(Vec::as_slice)).collect()
+    let mut lists = elements(bodies);
+    lists.extend(coupled.iter().map(Vec::as_slice));
+    lists
+}
+
+/// How a system was solved: the steps and the last estimate of an iteration, whether it gave
+/// way to the factorization ([`Stats::iterations`], [`Stats::iteration_error`],
+/// [`Stats::refactored`]), and the entries of the factors the system was solved with.
+#[derive(Default)]
+struct Iterated {
+    steps: usize,
+    error: f64,
+    refactored: bool,
+    entries: usize,
+}
+
+/// Solve the system of `stiffness` and `load`, which is that of `bodies` and `joints` as
+/// [`system`] numbers them, by iterating on it ([`Options::solver`]).
+fn iterate(
+    mut stiffness: Csr<f64>,
+    mut load: Vec<f64>,
+    bodies: &[Body],
+    joints: &Joints,
+    limits: &Limits,
+    refine: usize,
+) -> Result<(Vec<f64>, Iterated)> {
+    let modes = stiffness.n / 3;
+    let elements = elements(bodies);
+    let coupled = joints.unions(bodies);
+    let coupled: Vec<&[usize]> = coupled.iter().map(Vec::as_slice).collect();
+    // The functions of the coarse level.
+    let mut linear = vec![false; modes];
+    for mode in bodies.iter().flat_map(|body| body.space.linear_modes()) {
+        if let Some(flag) = linear.get_mut(mode) {
+            *flag = true;
+        }
+    }
+    // η²: the smallest of the bodies' fictitious stiffnesses, and no more than the one a step
+    // has when none is asked for.
+    let tolerance = bodies.iter().map(|body| body.fictitious).fold(Options::FICTITIOUS, f64::min);
+    let batch = bodies.iter().map(Body::block_size).min().unwrap_or(1);
+
+    let own = condense::own(modes, &elements, &coupled);
+    condense::condense(&mut stiffness, &mut load, &elements, &own, batch)?;
+    let kept = |mode: usize| !condense::is_own(&own, mode);
+    // What factoring the system of the other unknowns would take.
+    let work = fieldcraft_solver::cholesky::work(&condense::part(&stiffness, kept).1);
+    let mut levels = {
+        let blocks = schwarz::patches(modes, &elements, &coupled, &own);
+        Schwarz::new(&stiffness, &own, &linear, &blocks, limits.max_factor_entries)?
+    };
+    // As many steps as take the factorization's multiplications: a step has a product with
+    // the matrix, a multiplication for every entry it reads, and two substitutions with every
+    // factor of the preconditioner. A system with nothing to multiply has no unknowns left
+    // and no step to take.
+    let step = condense::entries(&stiffness, &own) as f64 + levels.levels.multiplications();
+    let most = if step > 0.0 { (work.multiplications / step).ceil() as usize } else { 0 };
+    let mut right = load.clone();
+    for (unknown, value) in right.iter_mut().enumerate() {
+        if !kept(unknown / 3) {
+            *value = 0.0;
+        }
+    }
+    let (mut u, run) = iterative::solve(
+        &right,
+        &mut |p: &[f64], q: &mut [f64]| condense::times(&stiffness, &own, p, q),
+        &mut |r: &[f64], z: &mut [f64]| levels.apply(r, z),
+        tolerance,
+        most,
+        &|| fieldcraft_model::progress::check().is_err(),
+    )?;
+    drop(right);
+    let mut iterated = Iterated { steps: run.steps, error: run.error, refactored: !run.settled, entries: levels.levels.entries() };
+    drop(levels);
+    if !run.settled {
+        // Not settled within the work of the factorization: the factorization, then, where its
+        // factor fits, which the count of its work has said already.
+        if work.entries > limits.max_factor_entries {
+            return Err(Error::Limit(format!(
+                "the iteration did not settle in {most} steps, the work of a factorization, and the factorization needs {} entries; \
+                 the limit is {} ({})",
+                work.entries,
+                limits.max_factor_entries,
+                smaller(refine)
+            )));
+        }
+        let (unknowns, columns) = condense::part(&stiffness, kept);
+        let factor = Factor::new(&columns, limits.max_factor_entries).map_err(|e| factor_error(e, refine))?;
+        drop(columns);
+        let mut found: Vec<f64> = unknowns.iter().map(|unknown| load.get(*unknown).copied().unwrap_or(0.0)).collect();
+        factor.solve(&mut found)?;
+        u.fill(0.0);
+        for (unknown, value) in unknowns.iter().zip(found) {
+            if let Some(slot) = u.get_mut(*unknown) {
+                *slot = value;
+            }
+        }
+        iterated.entries = factor.entries();
+    }
+    condense::recover(&stiffness, &load, &elements, &own, batch, &mut u)?;
+    Ok((u, iterated))
 }
 
 /// The second step of [`solve_at`], for one body or for several that bonds join
 /// ([`crate::bonds`]): the unknowns of all `bodies` numbered together in a fill-reducing order,
 /// their cells and the blocks of the `joints` added up into one matrix, and the matrix factored
-/// and solved. The solutions come in the bodies' order, each on its body's unknowns alone.
+/// or iterated on ([`Options::solver`], the one choice of the bodies). The solutions come in
+/// the bodies' order, each on its body's unknowns alone.
 /// `before` holds the entries of the stiffness and of its factor in the solve before, when
 /// there was one ([`Round::before`]). The unknowns of the bodies are renumbered in place: after
 /// an error they are numbered as the step that failed left them, and the bodies are of no
 /// further use.
 pub(crate) fn system(bodies: &mut [Body], joints: &Joints, before: Option<(usize, usize)>, limits: &Limits) -> Result<Vec<Solved>> {
     let refine = bodies.iter().map(|body| body.options.refine).max().unwrap_or(0);
+    let solver = one_solver(bodies.iter().map(|body| body.options.solver))?;
     // The unknowns of the bodies one after another, for a start.
     let mut total = 0usize;
     for body in bodies.iter_mut() {
@@ -2283,7 +2491,9 @@ pub(crate) fn system(bodies: &mut [Body], joints: &Joints, before: Option<(usize
             // and before the cell matrices are formed and the system is factored, when its
             // factor cannot fit: the larger system of the same part is taken to have no fewer
             // entries of the factor for each of the stiffness than the solve before it had (the
-            // fill of a nested dissection grows with the system).
+            // fill of a nested dissection grows with the system). Only where the system must
+            // be factored: one that may be iterated on is not held to its factor.
+            let before = before.filter(|_| solver == Solver::Factor);
             if let Some((stiffness, factor)) = before.filter(|(stiffness, _)| *stiffness > 0 && entries >= *stiffness) {
                 let least = entries as f64 * factor as f64 / stiffness as f64;
                 if least > limits.max_factor_entries as f64 {
@@ -2309,18 +2519,37 @@ pub(crate) fn system(bodies: &mut [Body], joints: &Joints, before: Option<(usize
         let parameter = |(body, element): (usize, usize)| solved.get(body).and_then(|own| own.nitsche.get(element)).copied().unwrap_or(0.0);
         joints.add_blocks(bodies, &parameter, &mut stiffness, &layout)?;
 
-        // The solution.
-        // The factorization reads the lower triangle, and the matrix is not needed after it is
-        // copied there.
-        let columns = UpperColumns::from_symmetric(&stiffness);
-        drop(stiffness);
-        let factor = Factor::new(&columns, limits.max_factor_entries).map_err(|e| factor_error(e, refine))?;
-        drop(columns);
-        let factor_entries = factor.entries();
-        solved.iter_mut().for_each(|solved| solved.stats.factor_entries = factor_entries);
+        // The solution: by the factorization, unless the system is to be iterated on or its
+        // factor does not fit and it may be.
+        let mut stiffness = Some(stiffness);
         let mut u = load;
-        factor.solve(&mut u)?;
-        drop(factor);
+        let mut iterated = Iterated::default();
+        if solver != Solver::Iterate
+            && let Some(matrix) = stiffness.as_ref()
+        {
+            let columns = UpperColumns::from_symmetric(matrix);
+            match Factor::plan(&columns, limits.max_factor_entries) {
+                Err(FactorError::TooLarge { .. }) if solver == Solver::Auto => {}
+                Err(e) => return Err(factor_error(e, refine)),
+                Ok(plan) => {
+                    // The factorization reads the columns, and the matrix is not needed once
+                    // it is copied there.
+                    stiffness = None;
+                    let factor = plan.factor().map_err(|e| factor_error(e, refine))?;
+                    iterated.entries = factor.entries();
+                    factor.solve(&mut u)?;
+                }
+            }
+        }
+        if let Some(stiffness) = stiffness {
+            (u, iterated) = iterate(stiffness, u, bodies, joints, limits, refine)?;
+        }
+        for solved in &mut solved {
+            solved.stats.factor_entries = iterated.entries;
+            solved.stats.iterations = iterated.steps;
+            solved.stats.iteration_error = iterated.error;
+            solved.stats.refactored = iterated.refactored;
+        }
         if u.iter().any(|x| !x.is_finite()) {
             return Err(Error::Singular("the solution is not finite: the stiffness is singular to working precision".into()));
         }
