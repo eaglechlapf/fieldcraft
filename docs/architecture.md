@@ -411,7 +411,10 @@ keeps no unit, only a consistent set.
    entries refuse a model that would not fit. A system whose factor would have more entries
    than its cap is iterated on instead (`Solver::Auto`, the default; `Solver::Factor` refuses
    it as before, `Solver::Iterate` iterates whatever the size; the parts of an assembly are
-   one system and are given the same choice):
+   one system and are given the same choice). With `Solver::Auto` a step whose factor fits
+   has the bits of `Solver::Factor`; one whose factor does not fit is iterated on where
+   `Solver::Factor` falls back (fewer levels where gaps end, a round of `Options::adapt`
+   left out) or refuses:
    - **The elements' own unknowns are taken out** (`condense`): a function that reaches one
      element alone couples with that element's functions only, so its unknowns are eliminated
      element by element, exactly (static condensation), in the matrix that is there.
@@ -447,7 +450,11 @@ keeps no unit, only a consistent set.
      the entries of the matrix that a product reads and twice those of the preconditioner's
      factors. One that has not stopped by then gives way to that factorization
      (`Stats::refactored`), or to a refusal where its factor does not fit. No constant is
-     measured. A small system gives way readily: its factorization is little work.
+     measured. A small system gives way readily: its factorization is little work. The cap
+     counts the iteration alone, not its setup (taking the own unknowns out, the factors of
+     the blocks, the factor of the coarse level). The worst case is a system that gives way:
+     the setup, then the factorization's multiplications spent iterating (rounded up to a
+     whole iteration), then the factorization itself.
    - **Singular systems** are refused as on the other path: by the elements' own unknowns, a
      block or the coarse level failing the factorization's pivot tolerance (the rigid motions
      of a part that nothing holds are linear, so the coarse level finds them), or by a
