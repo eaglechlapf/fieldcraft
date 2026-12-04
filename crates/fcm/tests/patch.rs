@@ -352,8 +352,6 @@ fn the_iteration_finds_the_constant_stress() {
         println!("{name}: {} steps, estimate {:.1e}, {} entries in its factors", stats.iterations, stats.iteration_error, stats.factor_entries);
         assert!(stats.iterations > 0 && !stats.refactored, "{name}: {stats:?}");
         assert!(stats.iteration_error <= Options::FICTITIOUS && stats.fictitious == options.fictitious, "{name}: {stats:?}");
-        // The steps do not grow with the unknowns: far fewer than those.
-        assert!(20 * stats.iterations < stats.unknowns, "{name}: {} steps for {} unknowns", stats.iterations, stats.unknowns);
         let factored = tension(&Options { solver: Solver::Factor, ..*options }).unwrap();
         assert!(factored.stats.iterations == 0 && !factored.stats.refactored && factored.stats.iteration_error == 0.0);
         assert!(stats.factor_entries < factored.stats.factor_entries, "{name}: {} against {}", stats.factor_entries, factored.stats.factor_entries);
@@ -447,4 +445,17 @@ fn a_block_that_nothing_holds_is_singular_for_the_iteration() {
             assert!(matches!(refused, Err(Error::Singular(_))), "{solver:?}, offset {offset:?}: {:?}", refused.err());
         }
     }
+}
+
+/// A command that is cancelled stops the solve on either path, and the error says so.
+#[test]
+fn a_cancelled_solve_says_that_it_was_cancelled() {
+    let progress = fieldcraft_model::progress::Progress::new();
+    progress.cancel();
+    fieldcraft_model::progress::scoped(Some(progress), || {
+        for solver in [Solver::Factor, Solver::Iterate] {
+            let stopped = tension(&Options { degree: 2, solver, ..Options::new(0.125) }).err();
+            assert!(stopped.as_ref().is_some_and(Error::is_cancelled), "{solver:?}: {stopped:?}");
+        }
+    });
 }

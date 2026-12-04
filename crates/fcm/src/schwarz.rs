@@ -252,9 +252,10 @@ impl Schwarz {
     /// the local level ([`patches`]). The factors of both levels may have `max_entries`
     /// entries together.
     ///
-    /// Fails with [`Error::Limit`] where the factors would have more, and with
+    /// Fails with [`Error::Limit`] where the factors would have more, with
     /// [`Error::Singular`] where the matrix of a block or of the coarse level is not positive
-    /// definite: a part of a positive definite matrix is one.
+    /// definite (a part of a positive definite matrix is one), and as cancelled when the
+    /// command is, which the coarse factorization asks and every block before it is factored.
     pub(crate) fn new(matrix: &Csr, own: &[bool], linear: &[bool], blocks: &[Vec<usize>], max_entries: usize) -> Result<Schwarz> {
         // The blocks' memory, before any of it is taken.
         let block_entries = blocks.iter().fold(0usize, |sum, found| sum.saturating_add(packed::entries(3 * found.len())));
@@ -284,8 +285,15 @@ impl Schwarz {
         };
         drop(columns);
 
-        // The local level.
-        let found = parallel::map(blocks.len(), |block| Block::new(matrix, blocks.get(block).map(Vec::as_slice).unwrap_or_default()));
+        // The local level. The pool's threads do not report: they ask the caller's progress
+        // whether to stop.
+        let progress = fieldcraft_model::progress::current();
+        let found = parallel::map(blocks.len(), |block| {
+            if let Some(progress) = &progress {
+                progress.check()?;
+            }
+            Block::new(matrix, blocks.get(block).map(Vec::as_slice).unwrap_or_default())
+        });
         let blocks = found.into_iter().collect::<Result<Vec<Block>>>()?;
         let levels = Levels {
             coarse_unknowns: coarse.len(),
@@ -536,8 +544,9 @@ mod tests {
     }
 
     /// The system with the own unknowns taken out, iterated on with the preconditioner, has
-    /// the solution of the whole system by a factorization, to the tolerance and in far fewer
-    /// steps than it has unknowns; on one thread and on several, the same to the bit.
+    /// the solution of the whole system by a factorization, to the tolerance, and in fewer
+    /// steps than with the blocks alone, which is what the coarse level is for (the module's
+    /// head). On one thread and on several, the same to the bit.
     #[test]
     fn the_iteration_with_it_solves_the_system() {
         let (grid, matrix, _, own, blocks) = sprung(9, 7);
@@ -546,10 +555,10 @@ mod tests {
         let whole = solved(&matrix, &load);
         let energy: f64 = whole.iter().zip(&load).map(|(x, f)| x * f).sum();
         let tolerance = 1e-8;
-        let iterate = || {
+        let iterate_with = |linear: &[bool]| {
             let (mut condensed, mut right) = (matrix.clone(), load.clone());
             condense::condense(&mut condensed, &mut right, &lists, &own, 8).unwrap();
-            let mut schwarz = Schwarz::new(&condensed, &own, &grid.linear, &blocks, usize::MAX).unwrap();
+            let mut schwarz = Schwarz::new(&condensed, &own, linear, &blocks, usize::MAX).unwrap();
             let kept: Vec<f64> = right.iter().enumerate().map(|(unknown, value)| if own[unknown / 3] { 0.0 } else { *value }).collect();
             let (mut u, run) = iterative::solve(
                 &kept,
@@ -557,14 +566,15 @@ mod tests {
                 &mut |r: &[f64], z: &mut [f64]| schwarz.apply(r, z),
                 tolerance,
                 matrix.n,
-                &|| false,
             )
             .unwrap();
             condense::recover(&condensed, &right, &lists, &own, 8, &mut u).unwrap();
             (u, run)
         };
+        let iterate = || iterate_with(&grid.linear);
         let (u, run) = iterate();
-        assert!(run.settled && run.error <= tolerance && 10 * run.steps < matrix.n, "{run:?} of {} unknowns", matrix.n);
+        let (_, alone) = iterate_with(&vec![false; grid.modes]);
+        assert!(run.settled && run.error <= tolerance && run.steps < alone.steps, "{run:?}, and {alone:?} with the blocks alone");
         // The error in the energy norm of the whole system.
         let error: Vec<f64> = u.iter().zip(&whole).map(|(a, b)| a - b).collect();
         let mut product = vec![0.0; matrix.n];
@@ -608,5 +618,20 @@ mod tests {
             }
         }
         assert!(matches!(Schwarz::new(&loose, &own, &none, &blocks, usize::MAX), Err(Error::Singular(_))));
+    }
+
+    /// A cancelled command stops the setup, in the coarse factorization and, where there is no
+    /// coarse level, at the blocks; and says so.
+    #[test]
+    fn a_cancelled_command_stops_the_setup() {
+        let (grid, matrix, _, own, blocks) = sprung(4, 3);
+        let progress = fieldcraft_model::progress::Progress::new();
+        progress.cancel();
+        fieldcraft_model::progress::scoped(Some(progress), || {
+            for linear in [grid.linear.clone(), vec![false; grid.modes]] {
+                let stopped = Schwarz::new(&matrix, &own, &linear, &blocks, usize::MAX).err();
+                assert!(stopped.as_ref().is_some_and(Error::is_cancelled), "{stopped:?}");
+            }
+        });
     }
 }

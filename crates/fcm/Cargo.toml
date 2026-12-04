@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-# Whether the command was cancelled, asked between the steps of the iteration.
+# Whether the command was cancelled, asked between the steps of the iteration and of its setup.
 fieldcraft-model = { workspace = true }
 fieldcraft-mesh = { workspace = true }
 fieldcraft-fem = { workspace = true }

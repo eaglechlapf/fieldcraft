@@ -166,7 +166,22 @@ pub enum Solver {
     /// Factored (a sparse Cholesky factorization): the solution of the system to rounding. A
     /// system whose factor does not fit its limit is refused.
     Factor,
-    /// Iterated on, whatever its size: conjugate gradients, to a tolerance.
+    /// Iterated on, whatever its size: conjugate gradients on the system without the unknowns
+    /// every element has to itself (`condense.rs`), preconditioned by the factors of blocks
+    /// of cells and of the grid's linear functions (`schwarz.rs`), which count against the
+    /// factor's limit. [`Stats::iterations`] and [`Stats::iteration_error`] say how it went.
+    ///
+    /// **The stop.** The error is estimated to be no more than η in the energy norm, relative
+    /// to the energy norm of what was found. η² is the fictitious stiffness of the step
+    /// ([`Stats::fictitious`]; of several bodies the smallest), and no more than
+    /// [`Options::FICTITIOUS`]. The estimate is no bound (`iterative.rs`), and an
+    /// [`Options::settle`] below η asks for less change than the stop resolves.
+    ///
+    /// **The cost.** The iteration may take the multiplications of factoring the system it is
+    /// on ([`fieldcraft_solver::cholesky::work`]). One that has not stopped by then is
+    /// factored after all ([`Stats::refactored`]), or refused where that factor does not fit:
+    /// the worst case is the preconditioner's setup, which that count leaves out, then those
+    /// multiplications iterating, then the factorization (docs/architecture.md, "The cap").
     Iterate,
 }
 
@@ -341,62 +356,8 @@ pub struct Options {
     /// The share of the indicator's sum whose cells a round of [`Options::adapt`] divides, in
     /// (0, 1) ([`Options::SHARE`]).
     pub share: f64,
-    /// How the system is solved.
-    ///
-    /// **Factored**, the solution is that of the system to rounding, and the factor takes
-    /// memory that grows faster than the system does: a system whose factor has more entries
-    /// than [`Limits::max_factor_entries`] cannot be factored.
-    ///
-    /// **Iterated on**, it takes less: the matrix, and the factors of a preconditioner, which
-    /// count against the same limit. The unknowns every element has to itself are taken out
-    /// first (`condense.rs`), and the others are found by conjugate gradients with an additive
-    /// Schwarz preconditioner of two levels, a block for the cells around every vertex and the
-    /// linear functions of the grid (`schwarz.rs`). The iteration stops when the error it
-    /// leaves is estimated to be no more than η in the energy norm, relative to the energy
-    /// norm of what it has found; `iterative.rs` says what the estimate is and what it does
-    /// not promise. What it has found is the solution of the system the elements' own
-    /// unknowns are taken out of, and its energy is in that system's stiffness: the whole
-    /// system's (the part's stiffness with the fictitious one and the terms of supports and
-    /// joints), less what the loads on those unknowns store in their elements alone, so
-    /// against the energy of the whole system the stop is no looser.
-    ///
-    /// η² is the fictitious stiffness the step is solved with ([`Stats::fictitious`]; of
-    /// several bodies the smallest), and [`Options::FICTITIOUS`] where that is larger. On
-    /// cells the surface cuts the fictitious stiffness adds an error of the order of its
-    /// square root in the energy norm (M. Dauge, A. Düster, E. Rank, *Theoretical and
-    /// numerical investigation of the finite cell method*, J. Sci. Comput. 65(3):1039–1064,
-    /// 2015; Theorem 4.1 of the preprint hal-00850602, for the p-version on a fixed grid with
-    /// exact integration), so the iteration is taken as far as the method's own error of that
-    /// kind goes and no further; a stiffness that was raised is no reason to stop sooner.
-    /// The constant of that bound is not known: this is the scale of the tolerance, not a
-    /// balance of two numbers. Rounds that follow the solution compare strain energies
-    /// ([`Options::settle`]), and the iteration stops where its estimate of what was missing
-    /// from the energy ten steps before is no more than η² of it: a `settle` below η asks
-    /// for a change smaller than the scale of that stop. The estimate is no bound, so the
-    /// energies are not known to η² of themselves.
-    ///
-    /// The iteration may take the multiplications that factoring its system would
-    /// ([`fieldcraft_solver::cholesky::work`]; a step's are the entries of the matrix that a
-    /// product reads and twice those of the preconditioner's factors), which bounds what is
-    /// lost on a system it suits badly at the work of the factorization. Where it has not
-    /// stopped by then, the system it was iterating on (the one left when the elements' own
-    /// unknowns are taken out) is factored after all ([`Stats::refactored`]), and the step is
-    /// refused where that factor does not fit. [`Stats::iterations`] and
-    /// [`Stats::iteration_error`] say how it went.
-    ///
-    /// At degree 1 every function is linear: the coarse level is the whole system, its
-    /// factor is the system's, and the iteration saves nothing. At any degree the coarse
-    /// level's factor grows as that of trilinear elements on the same cells does.
-    ///
-    /// A system is singular for the iteration where the unknowns an element has to itself,
-    /// a block or the coarse level of the preconditioner are singular to the factorization's
-    /// tolerance, or a step finds a direction without stiffness. A part that nothing holds is
-    /// found by the coarse level, whose functions can move as a rigid body. This is not the
-    /// factorization's test, which takes every unknown against those it eliminated before
-    /// it: either may refuse a system the other solves.
-    ///
-    /// The parts of an assembly are one system and are solved one way: parts that are given
-    /// different choices are refused.
+    /// How the system is solved ([`Solver`]). The parts of an assembly are one system: parts
+    /// that are given different choices are refused.
     pub solver: Solver,
 }
 
@@ -1079,7 +1040,7 @@ pub(crate) fn factor_error(e: FactorError, refine: usize) -> Error {
         }
         FactorError::OutOfMemory { entries } => Error::Limit(format!("no memory for a factorization of {entries} entries")),
         FactorError::Internal(message) => Error::Internal(message),
-        FactorError::Cancelled => Error::Invalid("cancelled".into()),
+        FactorError::Cancelled => fieldcraft_model::Error::Cancelled.into(),
     }
 }
 
@@ -2368,7 +2329,9 @@ fn iterate(
         }
     }
     // η²: the smallest of the bodies' fictitious stiffnesses, and no more than the one a step
-    // has when none is asked for.
+    // has when none is asked for. On cut cells that stiffness adds an error of the order of
+    // its square root in the energy norm (Dauge, Düster and Rank 2015, Theorem 4.1 of the
+    // preprint; docs/solvers/literature.md), which is as far as the iteration is taken.
     let tolerance = bodies.iter().map(|body| body.fictitious).fold(Options::FICTITIOUS, f64::min);
     let batch = bodies.iter().map(Body::block_size).min().unwrap_or(1);
 
@@ -2399,7 +2362,6 @@ fn iterate(
         &mut |r: &[f64], z: &mut [f64]| levels.apply(r, z),
         tolerance,
         most,
-        &|| fieldcraft_model::progress::check().is_err(),
     )?;
     drop(right);
     let mut iterated = Iterated { steps: run.steps, error: run.error, refactored: !run.settled, entries: levels.levels.entries() };

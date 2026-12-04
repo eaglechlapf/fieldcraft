@@ -147,12 +147,26 @@ pub enum Error {
     #[error("internal error: {0}")]
     Internal(String),
     #[error(transparent)]
+    Model(#[from] fieldcraft_model::Error),
+    #[error(transparent)]
     Surface(#[from] fieldcraft_mesh::Error),
     #[error(transparent)]
     Solver(#[from] fieldcraft_solver::Error),
 }
 
 impl Error {
+    /// Whether the solve stopped because its command was cancelled
+    /// ([`fieldcraft_model::progress`]), wherever in it that was noticed.
+    pub fn is_cancelled(&self) -> bool {
+        use fieldcraft_model::Error::Cancelled;
+        matches!(
+            self,
+            Error::Model(Cancelled)
+                | Error::Surface(fieldcraft_mesh::Error::Model(Cancelled))
+                | Error::Solver(fieldcraft_solver::Error::Model(Cancelled))
+        )
+    }
+
     /// The refusal of a system that is singular to working precision; `found` says where that
     /// showed.
     pub(crate) fn singular(found: &str) -> Error {

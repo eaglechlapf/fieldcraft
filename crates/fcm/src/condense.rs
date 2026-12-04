@@ -185,9 +185,11 @@ fn add_all(matrix: &mut Csr, updates: &[(&[usize], &[f64])]) -> Result<()> {
 /// are worked out at a time, on all threads, and taken off the matrix in their order
 /// ([`add_all`]).
 ///
-/// Fails with [`Error::Singular`] where the own unknowns of an element are not determined.
+/// Fails with [`Error::Singular`] where the own unknowns of an element are not determined,
+/// and as cancelled when the command is, which is asked before every batch.
 pub(crate) fn condense(matrix: &mut Csr, load: &mut [f64], elements: &[&[usize]], own: &[bool], batch: usize) -> Result<()> {
     for block in parallel::blocks(elements.len(), batch) {
+        fieldcraft_model::progress::check()?;
         let first = block.start;
         let found = {
             let (matrix, load) = (&*matrix, &*load);
@@ -240,9 +242,10 @@ pub(crate) fn condense(matrix: &mut Csr, load: &mut [f64], elements: &[&[usize]]
 
 /// The own unknowns of every element from the others in `u`, written into `u`: the module's
 /// third line, read from the rows and the loads [`condense`] left as they were. The arguments
-/// are those of [`condense`], after it.
+/// are those of [`condense`], after it; cancelled as it is.
 pub(crate) fn recover(matrix: &Csr, load: &[f64], elements: &[&[usize]], own: &[bool], batch: usize, u: &mut [f64]) -> Result<()> {
     for block in parallel::blocks(elements.len(), batch) {
+        fieldcraft_model::progress::check()?;
         let first = block.start;
         let found = {
             let u = &*u;
@@ -525,5 +528,21 @@ pub(crate) mod tests {
         let mut wrong = own.clone();
         wrong[2] = true;
         assert!(matches!(condense(&mut matrix, &mut load, &lists, &wrong, 8), Err(Error::Internal(_))));
+    }
+
+    /// A cancelled command stops both passes before their first batch, and says so.
+    #[test]
+    fn a_cancelled_command_stops_the_condensation() {
+        let (matrix, load, lists) = chain(3);
+        let lists: Vec<&[usize]> = lists.iter().map(Vec::as_slice).collect();
+        let own = own(matrix.n / 3, &lists, &[]);
+        let progress = fieldcraft_model::progress::Progress::new();
+        progress.cancel();
+        fieldcraft_model::progress::scoped(Some(progress), || {
+            let (mut condensed, mut right) = (matrix.clone(), load.clone());
+            assert!(matches!(condense(&mut condensed, &mut right, &lists, &own, 8), Err(e) if e.is_cancelled()));
+            assert!(condensed == matrix && right == load);
+            assert!(matches!(recover(&matrix, &load, &lists, &own, 8, &mut vec![0.0; matrix.n]), Err(e) if e.is_cancelled()));
+        });
     }
 }
